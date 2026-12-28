@@ -90,7 +90,7 @@ export const OCCASIONS = {
 
 export const DEFAULT_SETTINGS = {
   city: null, walk: true, office: 'jacket', slim: 'avoid', taller: true, middle: true,
-  complexion: 'skip', budget: 100,
+  complexion: 'skip', budget: 100, ai: true,
 };
 
 // Each slot lists the types that suit the occasion, with a preference score.

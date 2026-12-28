@@ -4,6 +4,7 @@ import {
 } from './engine.js';
 import * as db from './db.js';
 import { readPhoto } from './photo.js';
+import { recognise, stop } from './recognise.js';
 import { findCity, forecast } from './weather.js';
 
 const $ = (s) => document.querySelector(s);
@@ -195,7 +196,24 @@ async function importPhotos(files, camera) {
   S.added += done; saveMeta('added'); S.taking = camera;
   if (full) toast('Your phone is out of space for photos. Free some space, then add the rest.');
   else if (bad) toast(`${plural(bad, 'photo')} could not be read. Try saving as JPEG.`);
-  render(); if (done) labelNext();
+  render(); if (done) { labelNext(); lookAtPhotos(); }
+}
+
+// ---- Recognition: works through unlabelled photos one by one, in the order they will be shown ----
+let looking = false; let onSeen = null;
+async function lookAtPhotos() {
+  if (looking || !S.settings.ai) return;
+  looking = true; S.aiFailed = false;
+  try {
+    for (;;) {
+      const it = waiting().filter((i) => !i.seen).sort((a, b) => a.added - b.added)[0];
+      if (!it || !S.settings.ai) break;
+      const seen = await recognise(src(it.id));
+      if (it.type || !S.items.includes(it)) continue; // labelled or deleted meanwhile
+      it.seen = seen; await db.putItem({ ...it }); onSeen?.(it);
+    }
+  } catch (e) { console.warn('Recognition unavailable', e); S.aiFailed = true; onSeen?.(null); }
+  looking = false;
 }
 
 // ---- Labelling: two taps for most pieces ----
@@ -205,7 +223,8 @@ function labelNext() {
   const left = waiting().length;
   form(it, left > 1 ? `${left} photos to label` : 'What is this?', async (v) => {
     S.last = { group: TYPES[v.type].group, type: v.type };
-    await db.putItem(v); Object.assign(it, v); delete it.guess; S.looks = null;
+    delete v.guess; delete v.seen;
+    await db.putItem(v); delete it.guess; delete it.seen; Object.assign(it, v); S.looks = null;
     if (waiting().length) labelNext();
     else { closeSheet(); render(); toast('Added to your closet'); if (S.taking) afterPhoto(); }
   }, left > 1 ? 'Save and next' : 'Save');
@@ -218,8 +237,10 @@ function editSheet(it) {
   form(it, nameOf(it), async (v) => { await db.putItem(v); Object.assign(it, v); S.looks = null; closeSheet(); render(); toast('Saved'); }, 'Save', true);
 }
 function form(it, title, onSave, saveLabel, editing) {
-  const v = { ...it, type: it.type || S.last.type || null, colour: it.colour || it.guess?.[0] || null };
-  let group = v.type ? TYPES[v.type].group : S.last.group || 'tops'; let more = false; let drawn = false;
+  const useSeen = () => it.seen && S.settings.ai;
+  const v = { ...it, type: it.type || (useSeen() ? (it.seen.sure ? it.seen.types[0] : null) : S.last.type) || null, colour: it.colour || it.guess?.[0] || null };
+  let touched = false; let other = false;
+  let group = v.type ? TYPES[v.type].group : useSeen() ? TYPES[it.seen.types[0]].group : S.last.group || 'tops'; let more = false; let drawn = false;
   const draw = () => {
     const y = drawn ? sheet.scrollTop : 0; const x = drawn ? sheet.querySelector('.scroll')?.scrollLeft : null; drawn = true;
     const choice = (label, obj, key, dots) => h('fieldset', {}, h('legend', {}, label), h('div.chips', {}, Object.entries(obj).map(([k, l]) =>
@@ -228,9 +249,13 @@ function form(it, title, onSave, saveLabel, editing) {
     const colours = Object.fromEntries([...first, ...Object.keys(COLOURS).filter((k) => !first.includes(k))].map((k) => [k, COLOURS[k].label]));
     openSheet(title,
       h('img.labelpic', { src: src(it.id), alt: 'The piece you are labelling' }),
-      h('fieldset', {}, h('legend', {}, 'What is it?'),
-        h('div.chips.scroll', {}, Object.entries(GROUPS).map(([k, l]) => h('button.chip', { 'aria-pressed': String(group === k), onclick: () => { group = k; if (!v.type || TYPES[v.type].group !== k) v.type = null; draw(); } }, l))),
-        h('div.chips', { style: 'margin-top:.625rem' }, Object.entries(TYPES).filter(([, t]) => t.group === group).map(([k, t]) => h('button.chip', { 'aria-pressed': String(v.type === k), onclick: () => { v.type = k; draw(); } }, t.label)))),
+      !editing && S.settings.ai && !S.aiFailed ? h('fieldset', { 'aria-live': 'polite' }, h('legend', {}, 'It looks like'),
+        it.seen ? h('div.chips', {}, it.seen.types.map((k) => h('button.chip', { 'aria-pressed': String(v.type === k), onclick: () => { touched = true; other = false; v.type = k; group = TYPES[k].group; draw(); } }, TYPES[k].label)),
+          h('button.chip', { 'aria-pressed': String(other), onclick: () => { touched = true; other = true; v.type = null; draw(); } }, 'Something else'))
+          : h('p.soft.small', {}, 'Looking at the photo… The first time takes longer, while the recogniser downloads.')) : null,
+      !editing && useSeen() && !other ? null : h('fieldset', {}, h('legend', {}, editing || !S.settings.ai || S.aiFailed || other ? 'What is it?' : 'Or choose it yourself'),
+        h('div.chips.scroll', {}, Object.entries(GROUPS).map(([k, l]) => h('button.chip', { 'aria-pressed': String(group === k), onclick: () => { touched = true; group = k; if (!v.type || TYPES[v.type].group !== k) v.type = null; draw(); } }, l))),
+        h('div.chips', { style: 'margin-top:.625rem' }, Object.entries(TYPES).filter(([, t]) => t.group === group).map(([k, t]) => h('button.chip', { 'aria-pressed': String(v.type === k), onclick: () => { touched = true; v.type = k; draw(); } }, t.label)))),
       choice(it.guess ? 'Main colour (my guess is first, so check it)' : 'Main colour', colours, 'colour', true),
       h('details', { open: more || editing, ontoggle: (e) => { more = e.target.open; } }, h('summary', {}, 'Pattern, fit and weight'),
         choice('Pattern', PATTERNS, 'pattern'), choice('Fit', FITS, 'fit'), choice('Weight', WEIGHTS, 'weight'),
@@ -242,16 +267,23 @@ function form(it, title, onSave, saveLabel, editing) {
         : h('div.row', {}, h('button.btn', { onclick: () => askDelete(it, true) }, 'Delete this photo')),
       h('div.dock', {}, h('button.btn.main.wide', { disabled: !v.type || !v.colour, onclick: () => onSave(v).catch(fail('That could not be saved. Check that your phone has free space.')) }, saveLabel)));
     sheet.scrollTop = y;
-    const bar = sheet.querySelector('.scroll'); const on = bar.querySelector('[aria-pressed=true]');
-    bar.scrollLeft = x ?? (on ? on.offsetLeft - bar.offsetLeft - 18 : 0);
+    const bar = sheet.querySelector('.scroll'); const on = bar?.querySelector('[aria-pressed=true]');
+    if (bar) bar.scrollLeft = x ?? (on ? on.offsetLeft - bar.offsetLeft - 18 : 0);
   };
   draw();
+  onSeen = editing ? null : (which) => {
+    if (!sheet.open || (which && which !== it)) return;
+    if (which && touched && !it.seen.types.includes(v.type)) other = true; // keep a choice already made by hand
+    if (which && !touched) { v.type = it.seen.sure ? it.seen.types[0] : null; group = TYPES[it.seen.types[0]].group; }
+    draw();
+  };
 }
 function wornLine(it) {
   const n = S.history.filter((x) => x.items.includes(it.id)); const past = n.filter((x) => x.date <= dayStr());
   return h('p.soft.small', {}, past.length ? `Worn ${plural(past.length, 'time')}, last ${niceDay(past[0].date).toLowerCase() === 'today' ? 'today' : `on ${niceDay(past[0].date)}`}.` : 'No wears logged yet.');
 }
 function askDelete(it, unlabelled) {
+  onSeen = null;
   openSheet('Delete this piece?', h('p', {}, 'Its photo and details will be removed from this phone. This cannot be undone.'),
     h('div.row', {}, h('button.btn.main', { onclick: async () => {
       try { await db.delItem(it.id); } catch (e) { fail('It could not be deleted. Try again.')(e); return; }
@@ -339,6 +371,9 @@ function preferences(setup) {
 }
 function settingsView() {
   return [h('h1', {}, 'Settings'), preferences(false),
+    h('h2', {}, 'Photo recognition'),
+    toggle('Suggest what each piece is', S.settings.ai, (v) => { S.settings.ai = v; saveMeta('settings'); if (v) lookAtPhotos(); else stop(); }),
+    h('p.soft.small', {}, 'It runs on this phone and never uploads your photos. The first use downloads about 41 MB, so Wi-Fi is best.'),
     h('h2', {}, 'Backup'),
     h('p', {}, 'Your photos and closet are stored only on this phone. Save a backup to Files or iCloud Drive so you can restore them if you lose the phone or delete the app.'),
     h('p.soft.small', {}, S.lastBackup ? `Last backup: ${niceDay(S.lastBackup)}.` : 'No backup yet.'),
@@ -408,9 +443,9 @@ function openSheet(title, ...kids) {
   sheet.replaceChildren(h('div', {}, h('div.top', {}, h('h1', { style: 'font-size:1.375rem' }, title), h('button.linkish', { onclick: closeSheet }, 'Close')), kids));
   if (!sheet.open) sheet.showModal(); sheet.scrollTop = 0;
 }
-function closeSheet() { if (sheet.open) sheet.close(); }
+function closeSheet() { onSeen = null; if (sheet.open) sheet.close(); }
 sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
-sheet.addEventListener('close', () => { if (S.ready) render(true); });
+sheet.addEventListener('close', () => { if (!sheet.open) onSeen = null; if (S.ready) render(true); });
 function go(tab, keep) { S.tab = tab; if (!keep) S.at = 0; render(); }
 const TABS = { dress: ['Dress', dressView], closet: ['Closet', closetView], looks: ['Looks', looksView], settings: ['Settings', settingsView] };
 function render(stay) {
@@ -433,5 +468,5 @@ document.addEventListener('visibilitychange', () => { // a Home Screen app can s
   if (openedOn !== dayStr()) { openedOn = dayStr(); S.day = 0; S.manual = null; S.looks = null; if (!sheet.open) render(); }
   loadWeather();
 });
-load().then(() => { render(); if (S.ready) loadWeather(); }).catch((e) => { console.error(e); view.replaceChildren(h('h1', {}, 'Closet cannot open its storage'), h('p', {}, 'Private Browsing blocks it. Open this page in a normal Safari tab or from your Home Screen, then try again.')); });
+load().then(() => { render(); if (S.ready) { loadWeather(); lookAtPhotos(); } }).catch((e) => { console.error(e); view.replaceChildren(h('h1', {}, 'Closet cannot open its storage'), h('p', {}, 'Private Browsing blocks it. Open this page in a normal Safari tab or from your Home Screen, then try again.')); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
